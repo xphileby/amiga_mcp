@@ -18,6 +18,10 @@
 #include <proto/dos.h>
 #include <proto/intuition.h>
 #include <proto/graphics.h>
+#include <proto/icon.h>
+#include <proto/wb.h>
+#include <workbench/workbench.h>
+#include <workbench/startup.h>
 #include <intuition/intuition.h>
 #include <graphics/gfxbase.h>
 #include <graphics/text.h>
@@ -35,6 +39,8 @@
 extern struct ExecBase *SysBase;
 struct IntuitionBase *IntuitionBase = NULL;
 struct GfxBase *GfxBase = NULL;
+struct Library *IconBase = NULL;
+struct Library *WorkbenchBase = NULL;
 #endif
 
 /* Layout metrics derived at runtime from the inherited screen font. */
@@ -94,6 +100,15 @@ static ULONG hb_counter = 0;
 
 /* Window */
 static struct Window *win = NULL;
+static WORD g_win_x = 10, g_win_y = 20;     /* remembered across iconify */
+static char g_title[96] = BRIDGE_VERSION_STR;
+
+/* Iconify: title-bar gadget + Workbench AppIcon (start iconified) */
+#define GID_ICONIFY 1
+static struct Gadget g_icon_gad;
+static struct MsgPort   *g_app_port = NULL;
+static struct AppIcon   *g_app_icon = NULL;
+static struct DiskObject *g_app_dobj = NULL;
 
 /* Timer for periodic wake-up (snoop drain, heartbeat) */
 static struct MsgPort *timerPort = NULL;
@@ -118,10 +133,19 @@ static void open_libs(void)
         (CONST_STRPTR)"intuition.library", 36);
     GfxBase = (struct GfxBase *)OpenLibrary(
         (CONST_STRPTR)"graphics.library", 36);
+#ifndef __PPC__
+    /* optional: without them the bridge just never iconifies */
+    IconBase = OpenLibrary((CONST_STRPTR)"icon.library", 36);
+    WorkbenchBase = OpenLibrary((CONST_STRPTR)"workbench.library", 36);
+#endif
 }
 
 static void close_libs(void)
 {
+#ifndef __PPC__
+    if (WorkbenchBase) { CloseLibrary(WorkbenchBase); WorkbenchBase = NULL; }
+    if (IconBase)      { CloseLibrary(IconBase);      IconBase = NULL; }
+#endif
     if (GfxBase) {
         CloseLibrary((struct Library *)GfxBase);
         GfxBase = NULL;
@@ -135,6 +159,116 @@ static void close_libs(void)
 /* Lines shown: 3 status (Serial/Host/Clients) + log lines + 1 (Msgs). */
 #define UI_NUM_LINES (3 + UI_MAX_LOG_LINES + 2)  /* status + logs + Msgs + Cmd */
 
+/* Title-bar iconify button, placed just left of the depth gadget and sized
+ * like it so it fits whatever system-gadget theme is active. The glyph (a
+ * large box with a small filled box at its bottom left) is drawn with
+ * Border line lists in JAM1, so the title bar shows through like it does
+ * behind the system gadgets; pens come from the screen's DrawInfo. */
+#define ICON_MAX_ROWS 32
+static struct Border g_bd_outer, g_bd_fill, g_bd_small;
+static WORD g_xy_outer[10], g_xy_small[10], g_xy_fill[ICON_MAX_ROWS * 4];
+
+static void box_xy(WORD *xy, int l, int t, int r, int b)
+{
+    xy[0] = l; xy[1] = t;  xy[2] = r; xy[3] = t;  xy[4] = r; xy[5] = b;
+    xy[6] = l; xy[7] = b;  xy[8] = l; xy[9] = t;
+}
+
+static void add_iconify_gadget(struct Window *w)
+{
+    struct Gadget *g, *depth = NULL;
+    struct DrawInfo *dri;
+    UBYTE shadow = 1, shine = 2;
+    int gw, gh, l, r, t, b, sr, st, y, n;
+
+    if (!WorkbenchBase) return;                   /* nowhere to iconify to */
+    for (g = w->FirstGadget; g; g = g->NextGadget)
+        if ((g->GadgetType & 0x00F0) == GTYP_WDEPTH) depth = g;
+    gh = depth ? depth->Height : w->BorderTop;
+    gw = depth ? depth->Width  : w->BorderTop + 4;
+    if ((dri = GetScreenDrawInfo(w->WScreen)) != NULL) {
+        shadow = (UBYTE)dri->dri_Pens[SHADOWPEN];
+        shine  = (UBYTE)dri->dri_Pens[SHINEPEN];
+        FreeScreenDrawInfo(w->WScreen, dri);
+    }
+
+    l = gw / 5;  r = gw - gw / 5 - 1;  t = gh / 5;  b = gh - gh / 5 - 1;
+    sr = l + (r - l) / 2;  st = b - (b - t) / 2;  /* small box: bottom left */
+    if (b - st + 1 > ICON_MAX_ROWS) st = b - ICON_MAX_ROWS + 1;
+
+    box_xy(g_xy_outer, l, t, r, b);
+    box_xy(g_xy_small, l, st, sr, b);
+    for (n = 0, y = st; y <= b; y++, n++) {       /* fill: one line per row */
+        g_xy_fill[n * 4 + 0] = l;  g_xy_fill[n * 4 + 1] = y;
+        g_xy_fill[n * 4 + 2] = sr; g_xy_fill[n * 4 + 3] = y;
+    }
+    memset(&g_bd_outer, 0, sizeof(g_bd_outer));
+    memset(&g_bd_fill, 0, sizeof(g_bd_fill));
+    memset(&g_bd_small, 0, sizeof(g_bd_small));
+    g_bd_outer.FrontPen = shadow; g_bd_outer.DrawMode = JAM1;
+    g_bd_outer.Count = 5;  g_bd_outer.XY = g_xy_outer;  g_bd_outer.NextBorder = &g_bd_fill;
+    g_bd_fill.FrontPen = shine;   g_bd_fill.DrawMode = JAM1;
+    g_bd_fill.Count = n * 2; g_bd_fill.XY = g_xy_fill;  g_bd_fill.NextBorder = &g_bd_small;
+    g_bd_small.FrontPen = shadow; g_bd_small.DrawMode = JAM1;
+    g_bd_small.Count = 5;  g_bd_small.XY = g_xy_small;
+
+    memset(&g_icon_gad, 0, sizeof(g_icon_gad));
+    g_icon_gad.LeftEdge = depth ? depth->LeftEdge - gw + 1 : -(2 * gw);
+    g_icon_gad.TopEdge = 0;
+    g_icon_gad.Width = gw;  g_icon_gad.Height = gh;
+    g_icon_gad.Flags = GFLG_RELRIGHT | GFLG_GADGHCOMP;   /* GadgetRender = Border */
+    g_icon_gad.Activation = GACT_RELVERIFY | GACT_TOPBORDER;
+    g_icon_gad.GadgetType = GTYP_BOOLGADGET | GTYP_GZZGADGET;   /* border layer of a GZZ window */
+    g_icon_gad.GadgetRender = &g_bd_outer;
+    g_icon_gad.GadgetID = GID_ICONIFY;
+    AddGList(w, &g_icon_gad, 0, 1, NULL);
+    RefreshGList(&g_icon_gad, w, NULL, 1);
+}
+
+static void set_title(const char *t)
+{
+    strncpy(g_title, t, sizeof(g_title) - 1);
+    g_title[sizeof(g_title) - 1] = '\0';
+    if (win) SetWindowTitles(win, (STRPTR)g_title, (STRPTR)~0);
+}
+
+static struct Window *open_window(void);
+
+/* Close the window and put an AppIcon on the Workbench (or the Opus desktop,
+ * which patches workbench.library). FALSE = could not iconify (no Workbench
+ * yet, no icon): the caller keeps or opens the window, so the bridge is never
+ * invisible. */
+static BOOL iconify(void)
+{
+    if (!WorkbenchBase || g_app_icon) return g_app_icon != NULL;
+    if (!g_app_port && !(g_app_port = CreateMsgPort())) return FALSE;
+    if (!g_app_dobj && IconBase) {
+        g_app_dobj = GetDiskObject((STRPTR)"PROGDIR:amiga-bridge");
+        if (!g_app_dobj) g_app_dobj = GetDefDiskObject(WBTOOL);
+    }
+    if (!g_app_dobj) return FALSE;
+    g_app_dobj->do_CurrentX = NO_ICON_POSITION;
+    g_app_dobj->do_CurrentY = NO_ICON_POSITION;
+    g_app_icon = AddAppIconA(0, 0, (STRPTR)"AmigaBridge", g_app_port, 0,
+                             g_app_dobj, NULL);
+    if (!g_app_icon) return FALSE;
+    if (win) {
+        g_win_x = win->LeftEdge;  g_win_y = win->TopEdge;
+        CloseWindow(win);
+        win = NULL;
+    }
+    return TRUE;
+}
+
+static void uniconify(void)
+{
+    if (win) return;
+    win = open_window();
+    if (!win) return;                 /* keep the AppIcon, try again later */
+    if (g_app_icon) { RemoveAppIcon(g_app_icon); g_app_icon = NULL; }
+    g_ui_dirty = TRUE;
+}
+
 static struct Window *open_window(void)
 {
     struct NewWindow nw;
@@ -142,17 +276,17 @@ static struct Window *open_window(void)
     int innerW, innerH, totalW, totalH;
 
     memset(&nw, 0, sizeof(nw));
-    nw.LeftEdge = WIN_LEFT;
-    nw.TopEdge = WIN_TOP;
+    nw.LeftEdge = g_win_x;
+    nw.TopEdge = g_win_y;
     nw.Width = WIN_WIDTH;
     nw.Height = 120;                 /* provisional - resized to fit the font */
     nw.DetailPen = 0;
     nw.BlockPen = 1;
-    nw.Title = (UBYTE *)BRIDGE_VERSION_STR;
+    nw.Title = (UBYTE *)g_title;
     nw.Flags = WFLG_CLOSEGADGET | WFLG_DRAGBAR | WFLG_DEPTHGADGET |
                WFLG_ACTIVATE | WFLG_SMART_REFRESH |
                WFLG_GIMMEZEROZERO;
-    nw.IDCMPFlags = IDCMP_CLOSEWINDOW | IDCMP_REFRESHWINDOW;
+    nw.IDCMPFlags = IDCMP_CLOSEWINDOW | IDCMP_REFRESHWINDOW | IDCMP_GADGETUP;
     nw.Type = WBENCHSCREEN;
     nw.MinWidth = 80;   nw.MinHeight = 40;
     nw.MaxWidth = 2000; nw.MaxHeight = 2000;
@@ -179,6 +313,7 @@ static struct Window *open_window(void)
     totalW = innerW + w->BorderLeft + w->BorderRight;
     totalH = innerH + w->BorderTop + w->BorderBottom;
     ChangeWindowBox(w, w->LeftEdge, w->TopEdge, totalW, totalH);
+    add_iconify_gadget(w);
     return w;
 }
 
@@ -384,11 +519,14 @@ int main(int argc, char **argv)
         return 20;
     }
 
-    /* Open status window */
-    win = open_window();
-    if (!win) {
-        close_libs();
-        return 20;
+    /* Start iconified (AppIcon); open the status window only if that is
+     * not possible, e.g. Workbench is not up yet. */
+    if (!iconify()) {
+        win = open_window();
+        if (!win) {
+            close_libs();
+            return 20;
+        }
     }
 
     printf(BRIDGE_VERSION_STR " (build %s) starting\n", g_bridge_build);
@@ -428,7 +566,7 @@ int main(int argc, char **argv)
         printf("  IPC: FAILED\n");
         ui_add_log("ERR: Cannot create IPC port");
         Delay(100);
-        CloseWindow(win);
+        if (win) CloseWindow(win);
         close_libs();
         return 20;
     }
@@ -469,7 +607,7 @@ int main(int argc, char **argv)
                          "%s  -  Serial unit 0 @ %lu baud",
                          BRIDGE_VERSION_STR, (unsigned long)sel_param);
             }
-            SetWindowTitles(win, (STRPTR)title, (STRPTR)~0);
+            set_title(title);
         }
     }
 
@@ -509,12 +647,13 @@ int main(int argc, char **argv)
     /* Build signal mask */
     serialSig = transport_get_signal();   /* serial port sig OR tcp SIGIO */
     ipcSig = ipc_get_signal();
-    winSig = 1UL << win->UserPort->mp_SigBit;
 
     /* Main loop */
     while (running) {
         ULONG arexxSig = arexx_get_signal();
-        signals = serialSig | ipcSig | winSig | timerSig | arexxSig | SIGBREAKF_CTRL_C;
+        ULONG appSig = g_app_port ? 1UL << g_app_port->mp_SigBit : 0;
+        winSig = win ? 1UL << win->UserPort->mp_SigBit : 0;
+        signals = serialSig | ipcSig | winSig | appSig | timerSig | arexxSig | SIGBREAKF_CTRL_C;
 
         phase_set("wait");
         received = Wait(signals);
@@ -535,15 +674,32 @@ int main(int argc, char **argv)
             break;
         }
 
+        /* AppIcon: double-click opens the window again */
+        if (appSig && (received & appSig)) {
+            struct AppMessage *am;
+            BOOL open_it = FALSE;
+            phase_set("appicon");
+            while ((am = (struct AppMessage *)GetMsg(g_app_port)) != NULL) {
+                if (am->am_NumArgs == 0) open_it = TRUE;   /* not a drop */
+                ReplyMsg((struct Message *)am);
+            }
+            if (open_it) uniconify();
+        }
+
         /* Check window events */
-        if (received & winSig) {
+        if (winSig && (received & winSig)) {
             struct IntuiMessage *imsg;
+            BOOL do_iconify = FALSE;
             phase_set("window");
-            while ((imsg = (struct IntuiMessage *)GetMsg(win->UserPort)) != NULL) {
+            while (win && (imsg = (struct IntuiMessage *)GetMsg(win->UserPort)) != NULL) {
                 ULONG iclass = imsg->Class;
+                UWORD gid = (iclass == IDCMP_GADGETUP)
+                            ? ((struct Gadget *)imsg->IAddress)->GadgetID : 0;
                 ReplyMsg((struct Message *)imsg);
 
-                if (iclass == IDCMP_CLOSEWINDOW) {
+                if (iclass == IDCMP_GADGETUP && gid == GID_ICONIFY) {
+                    do_iconify = TRUE;
+                } else if (iclass == IDCMP_CLOSEWINDOW) {
                     ui_add_log("Window close");
                     running = FALSE;
                 } else if (iclass == IDCMP_REFRESHWINDOW) {
@@ -552,6 +708,7 @@ int main(int argc, char **argv)
                     g_ui_dirty = TRUE;
                 }
             }
+            if (do_iconify && running) iconify();   /* closes win: after the loop */
         }
 
         /* Drain the transport (serial bytes, or TCP accept + recv).
@@ -626,7 +783,7 @@ int main(int argc, char **argv)
                                  "%s  -  Serial unit 0 @ %lu baud",
                                  BRIDGE_VERSION_STR, (unsigned long)sel_param);
                     }
-                    SetWindowTitles(win, (STRPTR)title2, (STRPTR)~0);
+                    set_title(title2);
                 }
             }
 
@@ -723,6 +880,13 @@ int main(int argc, char **argv)
         CloseWindow(win);
         win = NULL;
     }
+    if (g_app_icon) RemoveAppIcon(g_app_icon);
+    if (g_app_port) {
+        struct Message *m;
+        while ((m = GetMsg(g_app_port)) != NULL) ReplyMsg(m);
+        DeleteMsgPort(g_app_port);
+    }
+    if (g_app_dobj) FreeDiskObject(g_app_dobj);
 
     close_libs();
 
