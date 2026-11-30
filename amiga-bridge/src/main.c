@@ -105,6 +105,11 @@ static char g_title[96] = BRIDGE_VERSION_STR;
 
 /* Iconify: title-bar gadget + Workbench AppIcon (start iconified) */
 #define GID_ICONIFY 1
+#ifdef __PPC__
+#define ICONIFY_AVAILABLE 0   /* untested on OS4: keep the plain window there */
+#else
+#define ICONIFY_AVAILABLE (WorkbenchBase != NULL)
+#endif
 static struct Gadget g_icon_gad;
 static struct MsgPort   *g_app_port = NULL;
 static struct AppIcon   *g_app_icon = NULL;
@@ -181,7 +186,7 @@ static void add_iconify_gadget(struct Window *w)
     UBYTE shadow = 1, shine = 2;
     int gw, gh, l, r, t, b, sr, st, y, n;
 
-    if (!WorkbenchBase) return;                   /* nowhere to iconify to */
+    if (!ICONIFY_AVAILABLE) return;               /* nowhere to iconify to */
     for (g = w->FirstGadget; g; g = g->NextGadget)
         if ((g->GadgetType & 0x00F0) == GTYP_WDEPTH) depth = g;
     gh = depth ? depth->Height : w->BorderTop;
@@ -240,7 +245,7 @@ static struct Window *open_window(void);
  * invisible. */
 static BOOL iconify(void)
 {
-    if (!WorkbenchBase || g_app_icon) return g_app_icon != NULL;
+    if (!ICONIFY_AVAILABLE || g_app_icon) return g_app_icon != NULL;
     if (!g_app_port && !(g_app_port = CreateMsgPort())) return FALSE;
     if (!g_app_dobj && IconBase) {
         g_app_dobj = GetDiskObject((STRPTR)"PROGDIR:amiga-bridge");
