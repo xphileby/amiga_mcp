@@ -524,14 +524,13 @@ int main(int argc, char **argv)
         return 20;
     }
 
-    /* Start iconified (AppIcon); open the status window only if that is
-     * not possible, e.g. Workbench is not up yet. */
-    if (!iconify()) {
-        win = open_window();
-        if (!win) {
-            close_libs();
-            return 20;
-        }
+    /* Open the status window (it can be iconified to an AppIcon from its
+     * title bar). Starting iconified (v1.27) made it unclear whether the
+     * bridge had started at all. */
+    win = open_window();
+    if (!win) {
+        close_libs();
+        return 20;
     }
 
     printf(BRIDGE_VERSION_STR " (build %s) starting\n", g_bridge_build);
