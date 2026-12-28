@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import time
 from contextlib import asynccontextmanager
@@ -27,6 +28,7 @@ from sse_starlette.sse import EventSourceResponse
 from .builder import Builder
 from .config import DevBenchConfig
 from .deployer import Deployer
+from . import disasm_actions
 from . import file_transfer
 from .emulator import EmulatorManager, winuae_launch_args
 from .fsuae_rpc import FsuaeRpcClient
@@ -60,6 +62,13 @@ _dbg_state: DebuggerState | None = None
 _dbg_stepping = False  # True while step/next is in progress (blocks other serial commands)
 _gdb_server: GDBServer | None = None
 _fsuae_rpc: FsuaeRpcClient | None = None
+
+# Process names /api/hostkey may type into (plus the configured emulator_process).
+_EMULATOR_PROCESS = re.compile(r"qemu-system-[a-z0-9_]+|fs-uae|winuae(64)?(\.exe)?", re.I | re.A)
+
+
+def _hostkey_process_allowed(name: str, configured: str) -> bool:
+    return bool(_EMULATOR_PROCESS.fullmatch(name)) or bool(configured and name == configured)
 
 
 async def shutdown_emulator(emulator) -> None:
@@ -786,6 +795,104 @@ async def api_write_memory(request: Request) -> JSONResponse:
     return JSONResponse({"status": "timeout"})
 
 
+_DISASM_OPS = ("range", "xrefs", "annotate", "export", "coverage")
+
+
+async def _walkthrough_launch(project: str) -> None:
+    """Build, deploy and start a game in the guest, then let it run."""
+    out = await _winuae_debug_run(project=project, stop_at="entry")
+    if isinstance(out, dict) and out.get("ok") is False:
+        from .walkthrough import WalkthroughError
+        raise WalkthroughError(f"Could not launch {project}: {out.get('errors') or out}")
+    await winuae_debug.call("resume")
+
+
+def _wire_walkthroughs(cfg: Any) -> None:
+    from . import walkthrough
+    root = Path(getattr(cfg, "project_root", "") or Path(__file__).resolve().parents[2])
+    walkthrough.configure(root / "examples", winuae_debug.call, _walkthrough_launch,
+                          samples=root / "amiga-devbench" / "samples")
+
+
+def _same_origin(request: Request) -> bool:
+    from urllib.parse import urlsplit
+    origin = request.headers.get("origin")
+    return not origin or urlsplit(origin).netloc == request.headers.get("host")
+
+
+async def api_walkthrough(request: Request) -> JSONResponse:
+    """/api/walkthrough/{list,status} (GET) and {play,stop} (POST)."""
+    from . import walkthrough
+    op = request.path_params["op"]
+    wants_post = op in ("play", "stop")
+    if request.method != ("POST" if wants_post else "GET") or op not in ("list", "status", "play", "stop"):
+        return JSONResponse({"ok": False, "error": "Unknown walkthrough operation or method"}, status_code=405)
+    if wants_post and not _same_origin(request):
+        return JSONResponse({"ok": False, "error": "Cross-origin requests are not allowed"}, status_code=403)
+    try:
+        if op == "list":
+            result = walkthrough.list_games()
+        elif op == "status":
+            result = walkthrough.status()
+        elif op == "stop":
+            result = walkthrough.stop()
+        else:
+            raw = await request.body()
+            args = json.loads(raw) if raw else {}
+            if not isinstance(args, dict) or not isinstance(args.get("game"), str):
+                raise walkthrough.WalkthroughError("Name the game")
+            speed = args.get("speed", 1.0)
+            if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0.1 <= speed <= 20:
+                raise walkthrough.WalkthroughError("speed must be a number from 0.1 to 20")
+            result = walkthrough.play(args["game"], float(speed), bool(args.get("launch", True)))
+    except (walkthrough.WalkthroughError, ValueError) as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    return JSONResponse({"ok": True, "result": result})
+
+
+async def api_disasm(request: Request) -> JSONResponse:
+    """POST /api/disasm/<op>: the disasm_<op> debugger action (same limits and
+    same-origin check as /api/winuae/<action>)."""
+    op = request.path_params["op"]
+    if op not in _DISASM_OPS:
+        return JSONResponse({"ok": False, "error": f"Unknown disassembler operation: {op}"}, status_code=404)
+    request.path_params["action"] = "disasm_" + op
+    return await make_winuae_endpoint(winuae_debug, {"debug_run": _winuae_debug_run})(request)
+
+
+async def api_disasm_upload(request: Request) -> JSONResponse:
+    """POST /api/disasm/upload: the raw bytes of an image (up to 16 MiB); the
+    result is the id to pass as `upload` to the other operations."""
+    from urllib.parse import urlsplit
+    from .disasm_actions import store_upload
+    from .winuae_debug import DebugError
+    origin = request.headers.get("origin")
+    if origin and urlsplit(origin).netloc != request.headers.get("host"):
+        return JSONResponse({"ok": False, "error": "Cross-origin requests are not allowed"}, status_code=403)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 16 * 1024 * 1024:
+            return JSONResponse({"ok": False, "error": "Image too large"}, status_code=413)
+        body.extend(chunk)
+    try:
+        sha = await asyncio.to_thread(store_upload, bytes(body))
+    except DebugError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    return JSONResponse({"ok": True, "result": {"id": sha, "size": len(body)}})
+
+
+async def _winuae_debug_run(project: str = "", **args) -> dict:
+    """The web panel's amiga_winuae_debug_run."""
+    from .guest_paths import launch_command
+    from .winuae_run import debug_run, program_name
+    if not project:
+        from .winuae_debug import DebugError
+        raise DebugError("Name the project to debug")
+    args["command"] = args.get("command") or launch_command(_config, program_name(project), "DH2:Dev")
+    return await debug_run(winuae_debug.call, project, builder=_builder, deployer=_deployer,
+                           conn=_conn, bus=_event_bus, **args)
+
+
 async def api_run_cycle(request: Request) -> JSONResponse:
     """Build, deploy, stop old instance, launch, and wait for client connect."""
     assert _builder is not None and _deployer is not None
@@ -798,7 +905,8 @@ async def api_run_cycle(request: Request) -> JSONResponse:
 
     command = body.get("command")
     binary_name = project.rstrip("/").split("/")[-1]
-    launch_command = command or f"Dropbox:Dev/{binary_name}"
+    from .guest_paths import launch_command as guest_command
+    launch_command = command or guest_command(_config, binary_name, "Dropbox:Dev")
 
     result: dict[str, Any] = {"project": project, "binary": binary_name}
 
@@ -1078,6 +1186,18 @@ async def serve_index(request: Request) -> HTMLResponse:
     return HTMLResponse("<h1>Web UI not found</h1>", status_code=404)
 
 
+async def serve_debug(request: Request) -> HTMLResponse:
+    """The standalone 68k debugger page (it uses only /api/winuae/*)."""
+    page = Path(__file__).parent / "web" / "debug.html"
+    return HTMLResponse(page.read_text(), headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+
+async def serve_disasm(request: Request) -> HTMLResponse:
+    """The whole-memory 68k disassembler page (it uses only /api/disasm/*)."""
+    page = Path(__file__).parent / "web" / "disasm.html"
+    return HTMLResponse(page.read_text(), headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+
 async def serve_static(request: Request) -> Response:
     """Serve static files from the web directory."""
     filename = request.path_params["filename"]
@@ -1097,7 +1217,7 @@ async def serve_static(request: Request) -> Response:
 
 def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
     """Create the Starlette application with MCP + Web API + static files."""
-    global _conn, _state, _event_bus, _builder, _deployer, _emulator, _config, _traffic, _plog, _dbg_state, _gdb_server, _fsuae_rpc
+    global _conn, _state, _event_bus, _builder, _deployer, _emulator, _config, _traffic, _plog, _dbg_state, _gdb_server, _fsuae_rpc, winuae_debug
 
     _state = AmigaState()
     _dbg_state = DebuggerState()
@@ -1147,6 +1267,9 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
     _force_bridge_deploy = bool(cfg and getattr(cfg, "emulator_ssh", ""))
     _deployer = Deployer(project_root, deploy_dir, force_bridge=_force_bridge_deploy)
 
+    # Read once: POST /api/config must not be able to widen the keystroke allowlist.
+    hostkey_process = cfg.emulator_process if cfg else ""
+
     # Emulator manager. If the active profile points at a remote emulator via
     # SSH, use RemoteEmulatorController; otherwise the traditional local
     # subprocess-driven EmulatorManager for FS-UAE.
@@ -1175,6 +1298,8 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
     )
     winuae_debug.emulator = _emulator if getattr(_emulator, "kind", "") == "winuae" else None
     init_winuae_tools(winuae_debug)
+    _wire_walkthroughs(cfg)
+    disasm_actions.configure(Path(project_root or Path(__file__).resolve().parents[2]).resolve())
 
     # FS-UAE remote-debug HTTP client (no-op against stock fs-uae)
     if cfg:
@@ -1189,7 +1314,7 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
     # Initialize MCP tools with shared state
     init_tools(
         _conn, _state, _builder, _deployer, _event_bus,
-        fsuae_rpc=_fsuae_rpc, emulator=_emulator,
+        fsuae_rpc=_fsuae_rpc, emulator=_emulator, config=_config,
     )
 
     # Add an INFO Logs-tab line for EVERY tool call (Claude's via /mcp and the
@@ -3012,19 +3137,34 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
         #   text     — plain text to type; shift is handled by cliclick
         #   key      — single named key (return, esc, delete, arrow-up, ...)
         #   enter    — if true, sends kp:return after text/key
-        #   process  — target process name (default: qemu-system-ppc)
+        #   process  — target process name (default: qemu-system-ppc); only an
+        #              emulator: qemu-system-*, fs-uae, winuae or the
+        #              configured emulator_process. Anything else is refused,
+        #              because typing into e.g. Terminal is command execution.
         import subprocess
-        body = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
         text = body.get("text")
         key = body.get("key")
         enter = bool(body.get("enter", False))
         proc_name = body.get("process", "qemu-system-ppc")
+        if not isinstance(proc_name, str) or not _hostkey_process_allowed(proc_name, hostkey_process):
+            return JSONResponse({"error": "process must be an emulator (qemu-system-*, fs-uae, "
+                                          "winuae or the configured emulator_process)"}, status_code=400)
         if not text and not key and not enter:
             return JSONResponse({"error": "provide text, key, or enter"}, status_code=400)
         try:
             subprocess.run(
-                ["osascript", "-e",
-                 f'tell application "System Events" to set frontmost of process "{proc_name}" to true'],
+                # proc_name is passed as argv, never interpolated into the script.
+                ["osascript",
+                 "-e", "on run argv",
+                 "-e", 'tell application "System Events" to set frontmost of process (item 1 of argv) to true',
+                 "-e", "end run",
+                 proc_name],
                 capture_output=True, text=True, timeout=5, check=True,
             )
         except subprocess.CalledProcessError as e:
@@ -3171,9 +3311,8 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
         return JSONResponse(await _fsuae_rpc.bp_clear())
 
     async def api_fsuae_bp_by_symbol(request: Request) -> JSONResponse:
-        """Cross-debugger feature: install a fs-uae CPU breakpoint at the
-        address of a function known to the bridge debugger's symbol tables.
-        Zero ambient cost — pure translation; only invoked on user action.
+        """Install a fs-uae CPU breakpoint at a function of the running
+        program: its offset in its hunk plus where AmigaOS loaded that hunk.
         """
         err = _require_rpc()
         if err: return err
@@ -3181,20 +3320,10 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
         project = request.query_params.get("project") or None
         if not name:
             return JSONResponse({"ok": False, "err": "missing name"})
-        from . import symbols
-        hit = symbols.lookup_function_address(name, project)
-        if hit is None:
-            return JSONResponse({
-                "ok": False,
-                "err": f"no symbol '{name}' in loaded projects — load symbols in the Debugger tab first",
-            })
-        resolved_project, addr = hit
+        from .fsuae_symbols import symbol_breakpoint
         skip = int(request.query_params.get("skip", "0"))
         oneshot = request.query_params.get("oneshot", "0") != "0"
-        body = await _fsuae_rpc.bp_add(f"0x{addr:08x}", skip=skip, oneshot=oneshot)
-        body["symbol"] = name
-        body["resolved_project"] = resolved_project
-        return JSONResponse(body)
+        return JSONResponse(await symbol_breakpoint(_fsuae_rpc, name, project, skip=skip, oneshot=oneshot))
 
     async def api_fsuae_watchpoints(request: Request) -> JSONResponse:
         err = _require_rpc()
@@ -3570,6 +3699,11 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
             "hint": "install fsuae_remote_patch in ~/.amiga-devbench/ or ~/code/ for a structural diff",
         })
 
+    async def api_devbench_config_save_unless_disabled(request: Request) -> JSONResponse:
+        if _config and _config.save_disabled:
+            return JSONResponse({"error": _config.save_disabled})
+        return await api_devbench_config_save(request)
+
     async def api_devbench_config_get(request: Request) -> JSONResponse:
         if not _config:
             return JSONResponse({"error": "No config loaded"})
@@ -3604,6 +3738,7 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
                 "active": _config.active_profile,
                 "available": sorted(_config.profiles.keys()),
             },
+            "save_disabled": _config.save_disabled,
             "fsuae_rpc": {
                 "enabled": _config.fsuae_rpc_enabled,
                 "port": _config.fsuae_rpc_port,
@@ -3614,49 +3749,49 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
         })
 
     async def api_devbench_config_save(request: Request) -> JSONResponse:
+        """Save the settings the form changed into the file the configuration
+        came from. Settings it did not change, including those given on the
+        command line, are not written."""
         if not _config:
             return JSONResponse({"error": "No config loaded"})
+        from .config import ConfigSaveError, save_changes
         body = await request.json()
-        # Update config fields
-        serial = body.get("serial", {})
-        if "host" in serial:
-            _config.serial_host = serial["host"]
-        if "port" in serial:
-            _config.serial_port = int(serial["port"])
-        if "mode" in serial:
-            _config.serial_mode = serial["mode"]
-        emu = body.get("emulator", {})
-        if "binary" in emu:
-            _config.emulator_binary = emu["binary"]
-        if "config" in emu:
-            _config.emulator_config = emu["config"]
-        if "auto_start" in emu:
-            _config.emulator_auto_start = bool(emu["auto_start"])
-        paths = body.get("paths", {})
-        if "deploy_dir" in paths:
-            _config.deploy_dir = paths["deploy_dir"]
-        bridge = body.get("bridge", {})
-        if "crash_handler_auto_enable" in bridge:
-            _config.crash_handler_auto_enable = bool(bridge["crash_handler_auto_enable"])
-        rpc = body.get("fsuae_rpc", {})
-        if "enabled" in rpc:
-            val = rpc["enabled"]
-            if isinstance(val, bool):
-                _config.fsuae_rpc_enabled = "on" if val else "off"
-            else:
-                _config.fsuae_rpc_enabled = str(val).lower()
-        if "port" in rpc:
-            _config.fsuae_rpc_port = int(rpc["port"])
-        if "pause_at_boot" in rpc:
-            _config.fsuae_rpc_pause_at_boot = bool(rpc["pause_at_boot"])
-        if "gdb_port" in rpc:
-            _config.fsuae_gdb_port = int(rpc["gdb_port"])
-        if "auto_pause_on_crash" in rpc:
-            _config.fsuae_auto_pause_on_crash = bool(rpc["auto_pause_on_crash"])
-        # Save to file
-        from .config import save_config
-        path = save_config(_config)
-        return JSONResponse({"status": "saved", "path": path})
+
+        def rpc_enabled(val: Any) -> str:
+            return ("on" if val else "off") if isinstance(val, bool) else str(val).lower()
+
+        form = {
+            ("serial", "host"): ("serial_host", str), ("serial", "port"): ("serial_port", int),
+            ("serial", "mode"): ("serial_mode", str),
+            ("emulator", "binary"): ("emulator_binary", str), ("emulator", "config"): ("emulator_config", str),
+            ("emulator", "auto_start"): ("emulator_auto_start", bool),
+            ("paths", "deploy_dir"): ("deploy_dir", str),
+            ("bridge", "crash_handler_auto_enable"): ("crash_handler_auto_enable", bool),
+            ("fsuae_rpc", "enabled"): ("fsuae_rpc_enabled", rpc_enabled),
+            ("fsuae_rpc", "port"): ("fsuae_rpc_port", int),
+            ("fsuae_rpc", "pause_at_boot"): ("fsuae_rpc_pause_at_boot", bool),
+            ("fsuae_rpc", "gdb_port"): ("fsuae_gdb_port", int),
+            ("fsuae_rpc", "auto_pause_on_crash"): ("fsuae_auto_pause_on_crash", bool),
+        }
+        changes: dict[str, Any] = {}
+        try:
+            for (section, key), (name, convert) in form.items():
+                values = body.get(section)
+                if isinstance(values, dict) and key in values:
+                    value = convert(values[key])
+                    if getattr(_config, name) != value:
+                        changes[name] = value
+        except (TypeError, ValueError) as exc:
+            return JSONResponse({"error": f"Invalid setting: {exc}"})
+        if not changes:
+            return JSONResponse({"status": "saved", "path": _config.config_path, "changed": []})
+        try:
+            path = save_changes(_config, changes)
+        except ConfigSaveError as exc:
+            return JSONResponse({"error": str(exc)})
+        for name, value in changes.items():
+            setattr(_config, name, value)
+        return JSONResponse({"status": "saved", "path": path, "changed": sorted(changes)})
 
     # ---- Helper: run SCRIPT command and get output ----
     async def _run_script(script: str, timeout: float = 10.0) -> tuple[str | None, str | None]:
@@ -5335,7 +5470,12 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
         # Rescue-channel keystroke injector (macOS + QEMU cocoa + cliclick)
         Route("/api/hostkey", api_hostkey, methods=["POST"]),
         # Native WinUAE debugger, shared with MCP tools.
-        Route("/api/winuae/{action}", make_winuae_endpoint(winuae_debug), methods=["GET", "POST"]),
+        Route("/api/winuae/{action}", make_winuae_endpoint(winuae_debug, {"debug_run": _winuae_debug_run}),
+              methods=["GET", "POST"]),
+        Route("/api/walkthrough/{op}", api_walkthrough, methods=["GET", "POST"]),
+        # Whole-memory disassembler: aliases of the disasm_* debugger actions
+        Route("/api/disasm/upload", api_disasm_upload, methods=["POST"]),
+        Route("/api/disasm/{op}", api_disasm, methods=["POST"]),
         # FS-UAE remote-debug RPC (patched fs-uae only; degrades gracefully)
         Route("/api/fsuae/status", api_fsuae_status, methods=["GET"]),
         Route("/api/fsuae/probe", api_fsuae_probe, methods=["POST"]),
@@ -5371,7 +5511,7 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
         Route("/api/fsuae/fd/load", api_fsuae_fd_load, methods=["POST"]),
         # DevBench config
         Route("/api/config", api_devbench_config_get, methods=["GET"]),
-        Route("/api/config", api_devbench_config_save, methods=["POST"]),
+        Route("/api/config", api_devbench_config_save_unless_disabled, methods=["POST"]),
         # Traffic log
         Route("/api/traffic", api_traffic_list, methods=["GET"]),
         Route("/api/traffic/detail", api_traffic_detail, methods=["GET"]),
@@ -5401,6 +5541,8 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
         Route("/health", health, methods=["GET"]),
         # Web UI - serve index.html at root
         Route("/", serve_index, methods=["GET"]),
+        Route("/debug", serve_debug, methods=["GET"]),
+        Route("/disasm", serve_disasm, methods=["GET"]),
         Route("/static/{filename}", serve_static, methods=["GET"]),
         # MCP endpoint - mount the ASGI handler directly
         Route("/mcp", mcp_asgi_handler, methods=["GET", "POST", "DELETE"]),
@@ -5408,8 +5550,128 @@ def create_app(args: Any, cfg: DevBenchConfig | None = None) -> Starlette:
 
     app = Starlette(routes=routes, lifespan=lifespan)
     app.add_middleware(TrafficMiddleware)
+    # Outside TrafficMiddleware (which reads bodies), inside SecurityMiddleware
+    # (so nothing is buffered for an unauthenticated request).
+    app.add_middleware(BodyLimitMiddleware)
+    # Outermost: runs before any route or other middleware.
+    app.add_middleware(
+        SecurityMiddleware,
+        token=os.environ.get("DEVBENCH_TOKEN") or None,
+        loopback_only=_is_loopback(_resolve_listen_host(args)),
+    )
 
     return app
+
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _is_loopback(host: str) -> bool:
+    return host in _LOOPBACK_HOSTS
+
+
+def _resolve_listen_host(args: Any) -> str:
+    """Listen address: --listen flag, else DEVBENCH_HOST, else 127.0.0.1."""
+    return (getattr(args, "listen", None)
+            or os.environ.get("DEVBENCH_HOST")
+            or "127.0.0.1")
+
+
+def _host_only(hostport: str) -> str:
+    """Strip the port from a Host header value / URL netloc."""
+    hostport = hostport.strip().lower()
+    if hostport.startswith("["):
+        return hostport[1:].split("]", 1)[0]
+    return hostport.rsplit(":", 1)[0] if hostport.count(":") == 1 else hostport
+
+
+MAX_BODY = 1024 * 1024
+
+
+class BodyLimitMiddleware:
+    """413 for request bodies over MAX_BODY (pure ASGI, so SSE streams work).
+
+    The body is read here, counting the bytes actually received (chunked, or a
+    wrong Content-Length), then replayed to the app. /api/disasm/upload is
+    exempt: it enforces its own, larger limit while streaming.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or (scope.get("method") == "POST"
+                                       and scope.get("path") == "/api/disasm/upload"):
+            return await self.app(scope, receive, send)
+        too_large = JSONResponse({"ok": False, "error": "Request body too large (limit 1 MiB)"},
+                                 status_code=413)
+        declared = dict(scope.get("headers", [])).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > MAX_BODY:
+            return await too_large(scope, receive, send)
+        body = bytearray()
+        more = True
+        while more:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > MAX_BODY:
+                return await too_large(scope, receive, send)
+            more = message.get("more_body", False)
+        pending = [{"type": "http.request", "body": bytes(body), "more_body": False}]
+
+        async def replay():
+            return pending.pop() if pending else await receive()
+
+        await self.app(scope, replay, send)
+
+
+class SecurityMiddleware:
+    """Token auth plus Host/Origin checks (pure ASGI, so SSE streams work).
+
+    - token set: every HTTP/WebSocket request needs it, as
+      ``Authorization: Bearer <token>`` or ``X-Devbench-Token``.
+    - loopback-only mode: the Host header must be a loopback name
+      (stops DNS rebinding).
+    - state-changing methods carrying an Origin header must be same-origin
+      (stops cross-site browser POSTs).
+    """
+
+    def __init__(self, app, token: str | None = None, loopback_only: bool = True):
+        self.app = app
+        self.token = token
+        self.loopback_only = loopback_only
+
+    async def _deny(self, scope, receive, send, status: int, msg: str):
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        await JSONResponse({"error": msg}, status_code=status)(scope, receive, send)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        import hmac
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+        host = headers.get("host", "")
+        if self.loopback_only and not _is_loopback(_host_only(host)):
+            return await self._deny(scope, receive, send, 403, "forbidden host")
+        origin = headers.get("origin")
+        unsafe = scope["type"] == "websocket" or scope.get("method") not in (
+            "GET", "HEAD", "OPTIONS")
+        if origin is not None and unsafe:
+            from urllib.parse import urlsplit
+            if origin == "null" or urlsplit(origin).netloc.lower() != host.lower():
+                return await self._deny(scope, receive, send, 403, "cross-origin request refused")
+        if self.token:
+            supplied = headers.get("x-devbench-token", "")
+            auth = headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                supplied = supplied or auth[7:].strip()
+            if not hmac.compare_digest(supplied.encode(), self.token.encode()):
+                return await self._deny(scope, receive, send, 401, "missing or invalid token")
+        await self.app(scope, receive, send)
 
 
 _LEGACY_PID_FILE = "/tmp/amiga-devbench.pid"
@@ -5418,18 +5680,8 @@ _PID_FILE = _LEGACY_PID_FILE
 
 def _private_pid_dir() -> str:
     """A per-user directory only its owner can use, for PID files."""
-    import getpass
-    import stat
-    import tempfile
-
-    d = os.path.join(tempfile.gettempdir(), f"amiga-devbench-{getpass.getuser()}")
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    st = os.lstat(d)
-    if not stat.S_ISDIR(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
-        raise RuntimeError(f"{d} is not a directory of ours; refusing to keep PID files there")
-    if os.name != "nt":
-        os.chmod(d, 0o700)
-    return d
+    from .rundir import private_dir
+    return private_dir()
 
 
 def _set_pid_file(port: int) -> None:
@@ -5523,6 +5775,12 @@ def run(args: Any, cfg: DevBenchConfig | None = None) -> None:
                  "amiga_devbench.server", "amiga_devbench.protocol"):
         logging.getLogger(name).setLevel(log_level)
 
+    listen_host = _resolve_listen_host(args)
+    if not _is_loopback(listen_host) and not os.environ.get("DEVBENCH_TOKEN"):
+        raise SystemExit(
+            f"Refusing to listen on {listen_host}: set DEVBENCH_TOKEN to require "
+            "a token on every request, or bind to 127.0.0.1.")
+
     # Kill any stale instance (on this port) before starting
     _set_pid_file(effective_port)
     _kill_stale_instance()
@@ -5533,7 +5791,7 @@ def run(args: Any, cfg: DevBenchConfig | None = None) -> None:
 
     config = uvicorn.Config(
         app,
-        host="0.0.0.0",
+        host=listen_host,
         port=effective_port,
         log_level=effective_log_level.lower(),
     )

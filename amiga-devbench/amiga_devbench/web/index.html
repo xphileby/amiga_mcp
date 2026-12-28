@@ -662,6 +662,12 @@
   <div class="header">
     <img src="/static/dev_bench_logo.png" alt="AmigaDevBench" onclick="showAbout()" title="About AmigaDevBench" style="height:96px;cursor:pointer;">
     <button onclick="showAbout()" style="background:none;border:1px solid var(--border);color:var(--text-dim);border-radius:4px;padding:2px 8px;font-size:10px;cursor:pointer;margin-left:4px;" title="About">About</button>
+    <a href="/debug" target="_blank" rel="noopener" id="debugLink" style="border:1px solid var(--border);color:var(--text-dim);border-radius:4px;padding:2px 8px;font-size:10px;margin-left:4px;text-decoration:none;" title="Open the 68k source-level debugger (WinUAE)">Debug</a>
+    <a href="/disasm" target="_blank" rel="noopener" id="disasmLink" style="border:1px solid var(--border);color:var(--text-dim);border-radius:4px;padding:2px 8px;font-size:10px;margin-left:4px;text-decoration:none;" title="Open the whole-memory 68k disassembler">Disasm</a>
+    <span id="walkthroughBox" style="display:none;margin-left:6px;font-size:10px;" title="Replay a game's captioned walkthrough on WinUAE">
+      <select data-testid="walkthrough-game" style="font-size:10px;max-width:130px;"></select>
+      <button type="button" data-testid="watch-walkthrough" style="font-size:10px;padding:2px 8px;">Watch walkthrough</button>
+    </span>
     <div class="platform-label" id="platformLabel" title="Which Amiga this devbench drives (the active profile's arch)">
       <span class="platform-name" id="platformName">Amiga</span>
       <span class="platform-sub" id="platformSub">--</span>
@@ -1684,7 +1690,7 @@
             <div class="stat-row"><span class="stat-label">Auto-enable Crash Handler</span><input id="cfgCrashAutoEnable" type="checkbox" checked title="Auto-enable crash handler when bridge daemon starts"></div>
             <div class="stat-row"><span class="stat-label">Deploy Dir</span><input id="cfgDeployDir" style="background:var(--bg-input);border:1px solid var(--border);border-radius:4px;color:var(--text-primary);padding:2px 6px;font-size:12px;width:400px;"></div>
             <div style="margin-top:10px;display:flex;gap:6px;">
-              <button class="btn orange" onclick="cfgSave()">Save Config</button>
+              <button class="btn orange" id="cfgSaveBtn" onclick="cfgSave()">Save Config</button>
               <button class="btn" onclick="cfgLoad()">Reload</button>
             </div>
             <div id="cfgMsg" style="font-size:11px;color:var(--green);margin-top:6px;"></div>
@@ -3290,6 +3296,12 @@ async function cfgLoad() {
     if (d.bridge) {
       document.getElementById('cfgCrashAutoEnable').checked = d.bridge.crash_handler_auto_enable !== false;
     }
+    {
+      const save = document.getElementById('cfgSaveBtn');
+      save.disabled = !!d.save_disabled;
+      save.title = d.save_disabled || '';
+      if (d.save_disabled) document.getElementById('cfgMsg').textContent = d.save_disabled;
+    }
     // Header badge: arch + active profile
     const arch = (d.build && d.build.arch) || 'm68k';
     const prof = (d.profile && d.profile.active) || '';
@@ -3336,7 +3348,8 @@ async function cfgSave() {
   try {
     const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     const d = await r.json();
-    document.getElementById('cfgMsg').textContent = d.status === 'saved' ? 'Config saved to ' + d.path : (d.error || 'Unknown error');
+    document.getElementById('cfgMsg').textContent = d.status !== 'saved' ? (d.error || 'Unknown error')
+      : (d.changed && !d.changed.length) ? 'Nothing changed' : 'Saved to ' + d.path;
     setTimeout(() => document.getElementById('cfgMsg').textContent = '', 5000);
   } catch(e) { document.getElementById('cfgMsg').textContent = 'Error: ' + e.message; }
 }
@@ -7566,5 +7579,6 @@ function dbgHandleSSE(event, data) {
 }
 </script>
 <script src="/static/winuae.js"></script>
+<script src="/static/walkthrough.js"></script>
 </body>
 </html>

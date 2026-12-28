@@ -325,7 +325,7 @@ are maintained server-side across sessions.
 | Tool | Parameters | Description |
 |---|---|---|
 | `amiga_create_project` | `name`, `template?` | Create new example project (window/screen/headless) |
-| `amiga_run` | `project`, `command?` | Deploy and launch (skip build) |
+| `amiga_run` | `project`, `command?` | Deploy and launch (skip build). Without `command` it runs the program from the guest's deploy folder: `[paths] amiga_deploy_dir`, else the device a WinUAE `.uae` mounts `deploy_dir` as, else `Dropbox:Dev` |
 
 ### FS-UAE Native Debugger (`amiga_fsuae_*`)
 
@@ -357,7 +357,7 @@ Always call `amiga_fsuae_status` first to confirm the patched build is detected 
 | `amiga_fsuae_breakpoint_add` | `addr`, `skip?`, `oneshot?` | Add BP (up to 20). Works on Kickstart ROM. |
 | `amiga_fsuae_breakpoint_list` | — | List with hit counts |
 | `amiga_fsuae_breakpoint_clear` | — | Remove all |
-| `amiga_fsuae_breakpoint_by_symbol` | `name`, `project?`, `skip?`, `oneshot?` | **Cross-debugger:** install a CPU BP at the address of a function known to the bridge symbol tables. Requires `amiga_load_symbols` to have been called first. |
+| `amiga_fsuae_breakpoint_by_symbol` | `name`, `project?`, `skip?`, `oneshot?` | Install a CPU BP at a function or symbol of the running program: its hunk offset plus where AmigaOS loaded that hunk, read from the guest's process list. Without `project`, the one project `amiga_load_symbols` loaded that defines `name`. Refuses a running copy whose code differs from the build. |
 | **Watchpoints (memory)** | | |
 | `amiga_fsuae_watchpoint_add` | `addr`, `size?`, `rwi?`, `mustchange?`, `val?`, `valmask?` | Hardware-style watchpoint (up to 20) |
 | `amiga_fsuae_watchpoint_list` | — | List active |
@@ -413,12 +413,30 @@ its behavior and the FS-UAE equivalents.
 | Tool | Parameters | Description |
 |---|---|---|
 | `amiga_winuae_control` | `action`, `count?`, `hard?`, `resume?`, `timeout?` | Connect, pause, resume, step N, step over, step out, wait, reset |
+| `amiga_winuae_debug_run` | `project`, `stop_at?`, `command?`, `launch?`, `build?`, `timeout?` | Build, deploy and launch a project; stop at its entry (`stop_at="entry"`) or a function (default `main`) |
 | `amiga_winuae_registers` | `register?`, `value?` | Read registers or write one, including USP, ISP and MSP |
-| `amiga_winuae_breakpoint` | `operation`, `address?`, `skip?`, `oneshot?`, `symbol?` | Breakpoints with hit counts; `symbol` uses `amiga_load_symbols` tables |
+| `amiga_winuae_breakpoint` | `operation`, `address?`, `skip?`, `oneshot?`, `symbol?`, `project?`, `file?`, `process?` | Breakpoints with hit counts; `symbol` is a function of the running program at its loaded address |
 | `amiga_winuae_watch` | `operation`, `address?`, `size?`, `access?`, `value?`, `mask?`, `change_only?` | Watches like `amiga_fsuae_watchpoint_*`, plus fetches and an access log |
-| `amiga_winuae_disassemble` | `address?`, `count?`, `annotate?`, `library?`, `source_xref?` | Disassembly with library-call names |
+| `amiga_winuae_disassemble` | `address?`, `count?`, `annotate?`, `library?`, `source_xref?`, `project?`, `file?`, `process?` | Disassembly with library-call names; `source_xref` adds the program's symbols and source lines |
 | `amiga_winuae_custom` / `amiga_winuae_stack` / `amiga_winuae_lookup` / `amiga_winuae_fd` | — | Chipset, stack, address names and library offsets |
 | `amiga_winuae_checkpoint` / `amiga_winuae_snapshots` | `operation`, `path?` / `slot?` | State files and slots |
+| `amiga_winuae_step_line` | `mode` (`into`/`over`), `project?`, `file?` | Run to the start of the next source line (DWARF line table) |
+| `amiga_winuae_run_to` | `address?`/`symbol?`/`line?`+`source?`, `timeout?` | Run to a location with a one-shot breakpoint |
+| `amiga_winuae_break_line` | `line`, `source?`, `condition?` | Breakpoint on a source line, optionally conditional |
+| `amiga_winuae_break_if` | `operation`, `address?`/`symbol?`, `condition?` | Breakpoint that stops only when an expression is non-zero |
+| `amiga_winuae_watch_expr` | `operation`, `expression?`, `id?` | Expressions evaluated at every stop |
+| `amiga_winuae_call_stack` | `max_frames?`, `project?`, `file?` | DWARF frames, or stack-heuristic frames, each labelled with its source |
+| `amiga_winuae_hw_inspect` | `chip?` | Decoded Paula, Denise, Agnus, sprites, Copper, blitter and CIA state |
+| `amiga_winuae_debug_state` | `call_stack?`, `project?`, `file?` | Registers, flags, location, call stack, watches and rewind status in one call |
+| `amiga_winuae_rewind_enable` / `amiga_winuae_rewind` / `amiga_winuae_rewind_status` | `enabled?`, `ring?` / `steps?` | Snapshot journal and reverse-step; see [DEBUGGER.md](DEBUGGER.md) |
+| `amiga_disasm_range` | `file?`, `upload?`, `live?`, `address?`, `length?`, `load_address?`, `base?`, `start?`, `count?`, `trace?` | Whole-image 68k listing with code/data split, labels, LVO and custom-register names; see [DISASSEMBLER.md](DISASSEMBLER.md) |
+| `amiga_disasm_xrefs` | `address`, image selection | Cross-references to an address (call, jump, branch, read, abs, imm, pointer, table) |
+| `amiga_disasm_annotate` | `labels?`, `comments?`, `regions?`, `entries?`, image selection | Save labels, comments, manual code/data regions and entry points to `disasm.json` |
+| `amiga_disasm_export` | `write_to?`, `verify?`, image selection | vasm (Motorola) source; re-assembled and compared byte for byte when vasm is available |
+| `amiga_disasm_coverage` | `operation?`, `seconds?`, image selection | Capture executed addresses from WinUAE's PC history into the coverage file |
+| `amiga_walkthrough_list` | | The games with a walkthrough (captions, length) and the exempt ones; see [WALKTHROUGHS.md](WALKTHROUGHS.md) |
+| `amiga_walkthrough_play` | `game`, `speed?`, `launch?` | Launch the game and replay its captioned input script on WinUAE in the background |
+| `amiga_walkthrough_status` / `amiga_walkthrough_stop` | | Current caption, progress and verdict; stop playback |
 
 ### REST API for fs-uae debugger
 

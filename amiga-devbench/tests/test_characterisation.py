@@ -104,7 +104,7 @@ def test_mcp_tool_registration_golden():
         "amiga_winuae_autosnap", "amiga_winuae_backtrace", "amiga_winuae_bitmap",
         "amiga_winuae_breakpoint", "amiga_winuae_capture", "amiga_winuae_checkpoint",
         "amiga_winuae_condition", "amiga_winuae_control", "amiga_winuae_copper",
-        "amiga_winuae_custom", "amiga_winuae_disassemble", "amiga_winuae_disk",
+        "amiga_winuae_custom", "amiga_winuae_debug_run", "amiga_winuae_disassemble", "amiga_winuae_disk",
         "amiga_winuae_dma_watch", "amiga_winuae_exception_stops", "amiga_winuae_fd",
         "amiga_winuae_guest_output", "amiga_winuae_history", "amiga_winuae_hunk",
         "amiga_winuae_input", "amiga_winuae_input_sequence", "amiga_winuae_inspect",
@@ -117,6 +117,16 @@ def test_mcp_tool_registration_golden():
         "amiga_winuae_watch", "amiga_winuae_write_memory",
         "amiga_kill_task",
         "amiga_input_pointer_pos",
+        # AM-4: source-level debugging
+        "amiga_winuae_break_if", "amiga_winuae_break_line", "amiga_winuae_call_stack",
+        "amiga_winuae_debug_state", "amiga_winuae_hw_inspect", "amiga_winuae_rewind",
+        "amiga_winuae_rewind_enable", "amiga_winuae_rewind_status", "amiga_winuae_run_to",
+        "amiga_winuae_step_line", "amiga_winuae_watch_expr",
+        # AM-4: whole-memory disassembler
+        "amiga_disasm_range", "amiga_disasm_xrefs", "amiga_disasm_annotate", "amiga_disasm_export",
+        "amiga_disasm_coverage",
+        # AM-4: game walkthroughs
+        "amiga_walkthrough_list", "amiga_walkthrough_play", "amiga_walkthrough_status", "amiga_walkthrough_stop",
     }
     assert set(actual) - set(expected) == added, "unexpected tool additions"
     assert set(expected) - set(actual) == set(), "tools removed"

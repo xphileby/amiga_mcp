@@ -14,6 +14,7 @@
  */
 #include <exec/types.h>
 #include <exec/ports.h>
+#include <exec/execbase.h>
 #include <devices/timer.h>
 #include <dos/dos.h>
 #include <intuition/intuition.h>
@@ -37,12 +38,37 @@ struct GfxBase *GfxBase;
 
 static const char ver[] = "$VER: claude_busy 1.0 (01.11.2026)";
 
+#ifdef __PPC__
+#define SYSB ((struct ExecBase *)SysBase)
+#else
+#define SYSB SysBase
+#endif
+
+/* Is t a task exec still runs? A banner that crashed and was killed from its
+ * Grim Reaper never removed its port, so the port's mp_SigTask can point at
+ * freed memory: signalling that crashes in the kernel. */
+static int task_alive(struct Task *t)
+{
+    struct Node *n;
+    if (!t) return 0;
+    for (n = SYSB->TaskReady.lh_Head; n->ln_Succ; n = n->ln_Succ)
+        if ((struct Task *)n == t) return 1;
+    for (n = SYSB->TaskWait.lh_Head; n->ln_Succ; n = n->ln_Succ)
+        if ((struct Task *)n == t) return 1;
+    return 0;
+}
+
+/* Ask every other banner to go (there can be several ports of that name when
+ * an old one died without removing its port); skip ports whose task is gone. */
 static void stop_other(void)
 {
-    struct MsgPort *p;
+    struct Node *n;
     Forbid();
-    if ((p = FindPort(PORTNAME)) != NULL)
-        Signal(p->mp_SigTask, SIGBREAKF_CTRL_C);
+    for (n = SYSB->PortList.lh_Head; n->ln_Succ; n = n->ln_Succ) {
+        struct MsgPort *p = (struct MsgPort *)n;
+        if (n->ln_Name && strcmp(n->ln_Name, PORTNAME) == 0 && task_alive(p->mp_SigTask))
+            Signal(p->mp_SigTask, SIGBREAKF_CTRL_C);
+    }
     Permit();
 }
 
@@ -94,6 +120,11 @@ int main(int argc, char **argv)
 
     /* one banner at a time: a new one replaces the old */
     stop_other();
+
+    /* Run below everything a test starts, so even a busy banner can't starve
+     * the bridge's programs (-10) or dos_signal_server (-5), which reaps
+     * exited processes. A busy banner at 0 once did, for whole sessions. */
+    SetTaskPri(FindTask(NULL), -20);
     if (!(port = CreateMsgPort())) goto out;
     port->mp_Node.ln_Name = (char *)PORTNAME;
     port->mp_Node.ln_Pri = 0;
@@ -163,6 +194,11 @@ int main(int argc, char **argv)
         sigs = Wait(SIGBREAKF_CTRL_C | (1UL << win->UserPort->mp_SigBit) | (1UL << tport->mp_SigBit));
         if (!CheckIO((struct IORequest *)tr)) AbortIO((struct IORequest *)tr);
         WaitIO((struct IORequest *)tr);
+        /* WaitIO takes an already-replied request without Wait(), so its
+         * signal stays set. On OS4 AbortIO replies at once, so after any
+         * window message the next Wait() returned at once, the loop aborted
+         * the new request again, and the banner spun ~2000 times a second. */
+        SetSignal(0, 1UL << tport->mp_SigBit);
 
         while ((im = (struct IntuiMessage *)GetMsg(win->UserPort)) != NULL) {
             if (im->Class == IDCMP_CLOSEWINDOW) done = 1;

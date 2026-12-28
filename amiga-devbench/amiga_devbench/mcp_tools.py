@@ -37,6 +37,7 @@ _event_bus: EventBus | None = None
 _dbg_state: DebuggerState | None = None
 _fsuae_rpc: FsuaeRpcClient | None = None
 _emulator: Any = None  # EmulatorManager | RemoteEmulatorController | None
+_config: Any = None  # DevBenchConfig
 
 mcp = FastMCP("amiga-dev")
 
@@ -52,9 +53,10 @@ def init_tools(
     event_bus: EventBus,
     fsuae_rpc: FsuaeRpcClient | None = None,
     emulator: Any = None,
+    config: Any = None,
 ) -> None:
     """Initialize module-level references for MCP tools."""
-    global _conn, _state, _builder, _deployer, _event_bus, _fsuae_rpc, _emulator
+    global _conn, _state, _builder, _deployer, _event_bus, _fsuae_rpc, _emulator, _config
     _conn = conn
     _state = state
     _builder = builder
@@ -62,6 +64,7 @@ def init_tools(
     _event_bus = event_bus
     _fsuae_rpc = fsuae_rpc
     _emulator = emulator
+    _config = config
 
 
 def _require_connected() -> tuple[SerialConnection, AmigaState, EventBus]:
@@ -98,11 +101,17 @@ async def _read_amiga_file_text(conn, bus, path: str, max_bytes: int = 65536,
     'file not ready / unreachable' from 'empty file'). Decodes latin-1 so raw
     bytes never raise.
     """
+    # The daemon caps a chunk so its hex fits one BRIDGE_MAX_LINE (8192):
+    # (8192 - len(path) - 40) / 2, about 4070 bytes, so it never returns 4096
+    # and a request for 4096 always looked like EOF after the first chunk:
+    # SCRIPT output over ~4 KB lost its sentinel and read as "[RUNNING]".
+    # Ask for a size every chunk can hold, so only a real EOF reads short.
+    chunk_size = 2048
     collected = bytearray()
     offset = 0
     while offset < max_bytes:
         async with bus.subscribe("file", "err") as queue:
-            conn.send({"type": "READFILE", "path": path, "offset": offset, "size": 4096})
+            conn.send({"type": "READFILE", "path": path, "offset": offset, "size": chunk_size})
             got = None
             deadline = asyncio.get_event_loop().time() + per_chunk_timeout
             while True:
@@ -126,7 +135,7 @@ async def _read_amiga_file_text(conn, bus, path: str, max_bytes: int = 65536,
         chunk = bytes.fromhex(hexd)
         collected.extend(chunk)
         offset += len(chunk)
-        if len(chunk) < 4096:
+        if len(chunk) < chunk_size:
             break  # short read => EOF
     return collected.decode("latin-1", errors="replace")
 
@@ -940,13 +949,33 @@ async def amiga_build_deploy_run(project: str, command: str | None = None) -> st
 
 
 @mcp.tool()
+async def amiga_winuae_debug_run(project: str, stop_at: str = "main", command: str | None = None,
+                                 launch: str = "bridge", build: bool = True, timeout: float = 30) -> dict:
+    """Debug a project under WinUAE from its start: build and deploy it (unless
+    build=false), stop a running instance, arm WinUAE's process break for the
+    program's name, launch it in the guest and stop at its first instruction
+    (stop_at="entry") or at a function of it (default main). Returns the PC and
+    its source line; the CPU stays paused for the other amiga_winuae_* tools.
+    launch="bridge" runs command (default: the program in the guest's deploy
+    folder, see amiga_deploy_dir) through the guest bridge; launch="none" waits for you to start it, for example with
+    amiga_winuae_input or from Workbench. Source lines need a -g build."""
+    from .guest_paths import launch_command
+    from .winuae_run import debug_run, program_name
+    from .winuae_tools import call
+    command = command or launch_command(_config, program_name(project), "DH2:Dev")
+    return await debug_run(call, project, builder=_builder, deployer=_deployer, conn=_conn, bus=_event_bus,
+                           command=command, stop_at=stop_at, launch=launch, build=build, timeout=timeout)
+
+
+@mcp.tool()
 async def amiga_run(project: str, command: str | None = None) -> str:
     """Build, deploy, stop previous instance, and launch an Amiga program. One-shot development cycle."""
     assert _builder is not None and _deployer is not None
 
     steps: list[str] = []
     binary_name = project.rstrip("/").split("/")[-1]
-    launch_command = command or f"Dropbox:Dev/{binary_name}"
+    from .guest_paths import launch_command as guest_command
+    launch_command = command or guest_command(_config, binary_name, "Dropbox:Dev")
 
     # 1. Build
     build_result = await _builder.build(project)
@@ -3175,29 +3204,22 @@ async def amiga_fsuae_breakpoint_clear() -> str:
 @mcp.tool()
 async def amiga_fsuae_breakpoint_by_symbol(name: str, project: str | None = None,
                                             skip: int = 0, oneshot: bool = False) -> str:
-    """Install a fs-uae CPU breakpoint at the address of a function known to the bridge symbol tables.
+    """Install a fs-uae CPU breakpoint at a function or symbol of a running program.
 
-    Cross-debugger feature: bridges the bridge debugger's source-level symbols
-    (loaded via amiga_load_symbols) into a fs-uae CPU breakpoint. Lets you say
-    `amiga_fsuae_breakpoint_by_symbol("draw_ball")` instead of looking up the
-    address manually.
+    The program must be running in the guest: AmigaOS loads it wherever it
+    finds memory, and the breakpoint goes to the symbol's offset in its hunk
+    plus that hunk's load address, read from the guest's process list.
+    Static functions are found through the DWARF of a -g build.
 
     name: function/symbol name (e.g. "draw_ball" or "main")
-    project: optional project name to disambiguate when multiple projects' symbols are loaded
+    project: the project the program is built from; without it, the project
+        whose symbols amiga_load_symbols loaded and that defines name
     skip/oneshot: same semantics as amiga_fsuae_breakpoint_add
     """
     if not _fsuae_rpc or not _fsuae_rpc.available:
         return _rpc_unavailable()
-    from . import symbols as _sym
-    hit = _sym.lookup_function_address(name, project)
-    if hit is None:
-        return (f"No symbol '{name}' found in loaded projects.\n"
-                "Load symbols first via amiga_load_symbols (or the Debugger tab → Load Symbols).")
-    proj, addr = hit
-    body = await _fsuae_rpc.bp_add(f"0x{addr:08x}", skip=skip, oneshot=oneshot)
-    body["symbol"] = name
-    body["resolved_project"] = proj
-    return _rpc_render(body)
+    from .fsuae_symbols import symbol_breakpoint
+    return _rpc_render(await symbol_breakpoint(_fsuae_rpc, name, project, skip=skip, oneshot=oneshot))
 
 
 @mcp.tool()

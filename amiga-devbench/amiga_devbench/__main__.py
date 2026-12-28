@@ -7,7 +7,8 @@ import argparse
 import sys
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    """The devbench command line, shared with the MCP stdio launcher."""
     parser = argparse.ArgumentParser(
         prog="amiga-devbench",
         description="Amiga DevBench - Host-side developer tool for Amiga cross-development",
@@ -33,6 +34,13 @@ def main():
     parser.add_argument(
         "--port", type=int, default=3000,
         help="HTTP server port (default: 3000)",
+    )
+    parser.add_argument(
+        "--listen", type=str, default=None, metavar="ADDR",
+        help="HTTP listen address (default: 127.0.0.1, or $DEVBENCH_HOST). "
+             "Any non-loopback address (e.g. 0.0.0.0 for the LAN) requires "
+             "$DEVBENCH_TOKEN; clients then send it as 'Authorization: Bearer "
+             "<token>' or 'X-Devbench-Token'.",
     )
     parser.add_argument(
         "--serial-host", type=str, default=None,
@@ -63,12 +71,51 @@ def main():
         help="Don't auto-start the emulator even if configured",
     )
     parser.add_argument(
+        "--emulator", action="store_true",
+        help="Start the emulator with devbench even if auto-start is off",
+    )
+    parser.add_argument(
+        "--emulator-binary", type=str, default=None,
+        help="Emulator to manage: FS-UAE, WinUAE (or WinUAE.app) or a launcher script",
+    )
+    parser.add_argument(
+        "--emulator-config", type=str, default=None,
+        help="The emulator's configuration file (.fs-uae or .uae)",
+    )
+    parser.add_argument(
+        "--winuae-debug-port", type=int, default=None,
+        help="Enable the WinUAE native debugger on this GDB port",
+    )
+    parser.add_argument(
+        "--winuae-debug-host", type=str, default=None,
+        help="Host of the WinUAE native debugger (default: from the config)",
+    )
+    parser.add_argument(
+        "--gdb-port", type=int, default=None,
+        help="Port of the bridge's GDB server (default: from the config, 2159)",
+    )
+    parser.add_argument(
+        "--fsuae-rpc", choices=["auto", "on", "off"], default=None,
+        help="Use FS-UAE's remote debugger: auto, on or off (default: from the config)",
+    )
+    parser.add_argument(
+        "--no-save-config", action="store_true",
+        help="Never save settings from the web UI (for a DevBench whose settings "
+             "are generated, such as a private MCP session's)",
+    )
+    parser.add_argument(
         "--log-level", type=str, default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Logging level (default: INFO)",
     )
+    return parser
 
-    args = parser.parse_args()
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "walkthrough":
+        from .walkthrough import main as walkthrough_main
+        sys.exit(walkthrough_main(sys.argv[2:]))
+    args = build_parser().parse_args()
 
     # Load config and apply CLI overrides
     from .config import load_config, apply_cli_overrides
@@ -82,6 +129,8 @@ def main():
 
     if args.no_emulator:
         cfg.emulator_auto_start = False
+    elif args.emulator:
+        cfg.emulator_auto_start = True
 
     from .server import run
     run(args, cfg)
